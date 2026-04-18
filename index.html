@@ -116,6 +116,12 @@
             0% { opacity: 1; box-shadow: 0 0 4px #10b981; }
             100% { opacity: 0.3; box-shadow: 0 0 0px #10b981; }
         }
+        .drone-marker-wrapper {
+            width: 28px; height: 28px; 
+            transition: transform 0.5s linear; 
+            transform-origin: center center;
+            display: flex; align-items: center; justify-content: center;
+        }
     </style>
 </head>
 <body>
@@ -131,6 +137,9 @@
             </div>
         </div>
         <div style="display: flex; gap: 24px; align-items: center;">
+            <div style="font-family: 'Inter', monospace; font-size: 11px; font-weight: 600; color: #64748b; border-right: 1px solid #e2e8f0; padding-right: 24px;">
+                <span id="utcClock"></span> 
+            </div>
             <div style="text-align: right;">
                 <div style="font-size: 10px; color: #64748b; font-weight: 600; text-transform: uppercase;">Mission Time</div>
                 <div id="tmr" class="text-primary" style="font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums;">00:00:00</div>
@@ -316,19 +325,13 @@ const $ = id => document.getElementById(id);
 const pad = n => n.toString().padStart(2,'0');
 const ts = () => $('tmr').textContent;
 
-// State variables
-let T = 0, mS = 0, dep = false;
-let altH = [], velH = [];
-let pitch = 3.2, roll = -1.5, yaw = 217.4;
-const MAX = 50, TILT_MAX = 80;
-let bat = 87, cpu = 42;
+// UTC Clock
+setInterval(() => {
+    $('utcClock').textContent = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+}, 1000);
+$('utcClock').textContent = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 
-let pitchH = [], rollH = [];
-let maxTilt = 0;
-let fallSamplesAgo = null, chuteSamplesAgo = null;
-let fallAltVal = null, chuteAltVal = null;
-
-// Multi-Location Setup
+// Set up Multi-Location and Physics Core
 const LOCATIONS = {
     islamabad: { lat: 33.7215, lng: 73.0433, name: 'Islamabad Ops' },
     mumbai: { lat: 19.0760, lng: 72.8777, name: 'Mumbai Tracking' },
@@ -338,15 +341,36 @@ const LOCATIONS = {
 };
 
 let currentLoc = 'islamabad';
-let BASE_LAT = LOCATIONS[currentLoc].lat, BASE_LNG = LOCATIONS[currentLoc].lng;
-let droneLat = BASE_LAT, droneLng = BASE_LNG;
-let latVel = 0.000008, lngVel = 0.000012;
-let latH = [BASE_LAT], lngH = [BASE_LNG];
+const DT = 0.5; // Timestep seconds
+const MAX = 100, TILT_MAX = 100;
 
-let leafletMap = null, droneMarker = null, originMarker = null, flightPath = null, fallMark = null, chuteMark = null;
+// Authentic Drone Physics State
+let drone = {
+    lat: LOCATIONS[currentLoc].lat,
+    lng: LOCATIONS[currentLoc].lng,
+    alt: 120.0,
+    vel: 14.5,
+    vZ: 0.0,
+    pitch: 2.0,
+    roll: 0.0,
+    yaw: 45.0,
+    
+    tgtAlt: 120.0,
+    tgtVel: 14.5,
+    tgtPitch: 0.0,
+    tgtRoll: 0.0,
+    tgtYaw: 45.0,
+    
+    bat: 87.0,
+    cpu: 42.0
+};
+let accel = { x: 0, y: 0, z: 1.0 }; // Real g-forces
 
-let scenarioActive = false, scenarioTick = 0, scenarioPhase = 'NORMAL';
+let altH = [], velH = [], latH = [], lngH = [], pitchH = [], rollH = [];
+let T = 0, mS = 0, dep = false, scenarioActive = false, scenarioTick = 0, scenarioPhase = 'NORMAL';
+let maxTilt = 0, fallSamplesAgo = null, chuteSamplesAgo = null, fallLatLng = null, chuteLatLng = null;
 let firedEvents = new Set();
+let leafletMap = null, droneMarker = null, originMarker = null, flightPath = null, fallMark = null, chuteMark = null;
 
 const LOG = [
   '00:00:00 [INIT] System boot sequence initiated.',
@@ -356,19 +380,19 @@ const LOG = [
   '00:00:08 [INFO] Launch sequence successful. Airborne.'
 ];
 
-function initHistories() {
-  for (let i = 0; i < MAX; i++) {
-    altH.push(108 + Math.sin(i * .2) * 10 + Math.random() * 3);
-    velH.push(13 + Math.cos(i * .15) * 2 + Math.random());
-  }
-  for (let i = 0; i < TILT_MAX; i++) {
-    pitchH.push((Math.random() - .5) * 10);
-    rollH.push((Math.random() - .5) * 8);
-  }
+function resetHistories() {
+    altH = []; velH = []; latH = []; lngH = []; pitchH = []; rollH = [];
+    for(let i=0; i<MAX; i++){
+        altH.push(drone.alt); velH.push(drone.vel);
+        latH.push(drone.lat); lngH.push(drone.lng);
+    }
+    for(let i=0; i<TILT_MAX; i++){
+        pitchH.push(drone.pitch); rollH.push(drone.roll);
+    }
 }
-initHistories();
+resetHistories();
 
-// Setup UI Chart defaults
+// Build UI Charts
 Chart.defaults.font.family = "'Inter', sans-serif";
 Chart.defaults.color = "#64748b";
 
@@ -415,98 +439,105 @@ const LLC = new Chart($('latlngChart'), {
   type: 'scatter',
   data: {
     datasets: [
-      { data: [{ x: BASE_LNG, y: BASE_LAT }], borderColor: '#3b82f6', backgroundColor: '#3b82f6', pointRadius: 2.5, pointHoverRadius: 4, showLine: true, tension: .4, borderWidth: 1, fill: false, label: 'trail' },
-      { data: [{ x: BASE_LNG, y: BASE_LAT }], borderColor: '#10b981', backgroundColor: '#10b981', pointRadius: 5, pointStyle: 'rectRot', showLine: false, label: 'origin' },
+      { data: [], borderColor: '#3b82f6', backgroundColor: '#3b82f6', pointRadius: 1.5, pointHoverRadius: 4, showLine: true, tension: .4, borderWidth: 1, fill: false, label: 'trail' },
+      { data: [], borderColor: '#10b981', backgroundColor: '#10b981', pointRadius: 5, pointStyle: 'rectRot', showLine: false, label: 'origin' },
       { data: [], borderColor: '#ef4444', backgroundColor: '#ef4444', pointRadius: 5, showLine: false, label: 'fall' },
-      { data: [{ x: BASE_LNG, y: BASE_LAT }], borderColor: '#f59e0b', backgroundColor: '#f59e0b', pointRadius: 6, pointStyle: 'triangle', showLine: false, label: 'current' }
+      { data: [], borderColor: '#f59e0b', backgroundColor: '#f59e0b', pointRadius: 6, pointStyle: 'triangle', showLine: false, label: 'current' }
     ]
   },
   options: {
     responsive: true, maintainAspectRatio: false, animation: false,
-    plugins: {
-      legend: { display: false },
-      tooltip: { enabled: true, callbacks: { label: c => `LAT: ${c.parsed.y.toFixed(5)} LNG: ${c.parsed.x.toFixed(5)}` } }
-    },
+    plugins: { legend: { display: false }, tooltip: { enabled: true } },
     scales: {
-      x: { grid: { color: '#f1f5f9' }, border: { display: false }, ticks: { font: { size: 9 }, maxTicksLimit: 4 } },
-      y: { grid: { color: '#f1f5f9' }, border: { display: false }, ticks: { font: { size: 9 }, maxTicksLimit: 4 } }
+      x: { 
+          grid: { color: '#f1f5f9' }, border: { display: false }, ticks: { font: { size: 9 }, maxTicksLimit: 4 },
+          suggestedMin: LOCATIONS[currentLoc].lng - 0.001, suggestedMax: LOCATIONS[currentLoc].lng + 0.001
+      },
+      y: { 
+          grid: { color: '#f1f5f9' }, border: { display: false }, ticks: { font: { size: 9 }, maxTicksLimit: 4 },
+          suggestedMin: LOCATIONS[currentLoc].lat - 0.001, suggestedMax: LOCATIONS[currentLoc].lat + 0.001
+      }
     }
   }
 });
 
 function initLeaflet() {
   leafletMap = L.map('leafmap', {
-    center: [BASE_LAT, BASE_LNG], zoom: 16, zoomControl: true, attributionControl: false, scrollWheelZoom: false
+    center: [drone.lat, drone.lng], zoom: 16, zoomControl: true, attributionControl: false, scrollWheelZoom: false
   });
   
-  // Google Hybrid (Satellite + Labels) - Modern Dynamic View
   const googleHybrid = L.tileLayer('http://mt0.google.com/vt/lyrs=y&hl=en&x={x}&y={y}&z={z}', {
     maxZoom: 20, subdomains:['mt0','mt1','mt2','mt3']
   }).addTo(leafletMap);
 
-  // Carto Light as fallback option
   const cartoLight = L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
     subdomains: 'abcd', maxZoom: 19
   });
 
-  L.control.layers({
-      "Satellite Map": googleHybrid,
-      "Street Map": cartoLight
-  }, null, { position: 'topright' }).addTo(leafletMap);
+  L.control.layers({ "Satellite Map": googleHybrid, "Street Map": cartoLight }, null, { position: 'topright' }).addTo(leafletMap);
 
-  L.control.attribution({ prefix: false }).addAttribution(
-    '<span style="color:#94a3b8;font-size:9px;">© Google Maps · © CARTO</span>'
-  ).addTo(leafletMap);
+  L.control.attribution({ prefix: false }).addAttribution('<span style="color:#94a3b8;font-size:9px;">© Google Maps · © CARTO</span>').addTo(leafletMap);
 
   const droneIcon = L.divIcon({
-    html: `<div style="width:20px;height:20px;background:#f59e0b;border-radius:50%;border:2px solid #fff;box-shadow:0 3px 8px rgba(0,0,0,0.4); animation: pulseAlert 2s infinite;"></div>`,
-    iconSize: [20, 20], iconAnchor: [10, 10], className: ''
+    html: `
+    <div id="droneMarkerWrapper" class="drone-marker-wrapper" style="transform: rotate(${drone.yaw}deg);">
+        <svg viewBox="0 0 32 32" width="28" height="28" style="filter: drop-shadow(0 4px 6px rgba(0,0,0,0.5));">
+           <line x1="6" y1="6" x2="26" y2="26" stroke="#94a3b8" stroke-width="3"/>
+           <line x1="6" y1="26" x2="26" y2="6" stroke="#94a3b8" stroke-width="3"/>
+           <circle cx="6" cy="6" r="4.5" fill="rgba(37,99,235,0.85)" stroke="#fff" stroke-width="1.5"/>
+           <circle cx="26" cy="6" r="4.5" fill="rgba(37,99,235,0.85)" stroke="#fff" stroke-width="1.5"/>
+           <circle cx="6" cy="26" r="4.5" fill="rgba(239,68,68,0.85)" stroke="#fff" stroke-width="1.5"/>
+           <circle cx="26" cy="26" r="4.5" fill="rgba(239,68,68,0.85)" stroke="#fff" stroke-width="1.5"/>
+           <circle cx="16" cy="16" r="6" fill="#1e293b" stroke="#fff" stroke-width="2"/>
+           <polygon points="16,6 12,14 20,14" fill="#10b981" />
+        </svg>
+    </div>`,
+    iconSize: [28, 28], iconAnchor: [14, 14], className: ''
   });
 
-  originMarker = L.circleMarker([BASE_LAT, BASE_LNG], {
+  originMarker = L.circleMarker([drone.lat, drone.lng], {
     radius: 6, color: '#10b981', fillColor: '#10b981', fillOpacity: 0.9, weight: 2
   }).addTo(leafletMap).bindPopup(
     `<div style="font-weight:600;color:#0f172a;margin-bottom:2px;">Origin Point</div><div style="color:#64748b;">${LOCATIONS[currentLoc].name}</div>`
   );
 
-  droneMarker = L.marker([BASE_LAT, BASE_LNG], { icon: droneIcon }).addTo(leafletMap);
-  flightPath = L.polyline([[BASE_LAT, BASE_LNG]], {
+  droneMarker = L.marker([drone.lat, drone.lng], { icon: droneIcon }).addTo(leafletMap);
+  flightPath = L.polyline([[drone.lat, drone.lng]], {
     color: '#3b82f6', weight: 4, opacity: 0.9, dashArray: '6,6'
   }).addTo(leafletMap);
 
   setTimeout(() => leafletMap.invalidateSize(), 200);
 }
 
-// Location Switch Logic
 window.changeLocation = function(locKey) {
     if(!LOCATIONS[locKey]) return;
     currentLoc = locKey;
-    BASE_LAT = LOCATIONS[locKey].lat;
-    BASE_LNG = LOCATIONS[locKey].lng;
-    droneLat = BASE_LAT; droneLng = BASE_LNG;
+    
+    drone.lat = LOCATIONS[locKey].lat;
+    drone.lng = LOCATIONS[locKey].lng;
+    drone.yaw = 45; drone.tgtYaw = 45;
     
     $('locNameDisp').textContent = LOCATIONS[locKey].name.toUpperCase();
     
-    latH = [BASE_LAT]; lngH = [BASE_LNG];
+    resetHistories();
     if(fallMark) { fallMark.remove(); fallMark = null; }
     if(chuteMark) { chuteMark.remove(); chuteMark = null; }
     
     if(leafletMap) {
-        leafletMap.setView([BASE_LAT, BASE_LNG], 16, {animate: true, duration: 1.5});
-        droneMarker.setLatLng([BASE_LAT, BASE_LNG]);
-        flightPath.setLatLngs([[BASE_LAT, BASE_LNG]]);
-        originMarker.setLatLng([BASE_LAT, BASE_LNG]).bindPopup(
-            `<div style="font-weight:600;color:#0f172a;">Origin Point</div><div style="color:#64748b;">${LOCATIONS[locKey].name}</div>`
+        leafletMap.setView([drone.lat, drone.lng], 16, {animate: true, duration: 1.5});
+        droneMarker.setLatLng([drone.lat, drone.lng]);
+        flightPath.setLatLngs([[drone.lat, drone.lng]]);
+        originMarker.setLatLng([drone.lat, drone.lng]).bindPopup(
+            `<div style="font-weight:600;color:#0f172a;margin-bottom:2px;">Origin Point</div><div style="color:#64748b;">${LOCATIONS[locKey].name}</div>`
         );
     }
     
-    LLC.data.datasets[0].data = [{x: BASE_LNG, y: BASE_LAT}];
-    LLC.data.datasets[1].data = [{x: BASE_LNG, y: BASE_LAT}];
-    LLC.data.datasets[2].data = [];
-    LLC.data.datasets[3].data = [{x: BASE_LNG, y: BASE_LAT}];
+    LLC.options.scales.x.suggestedMin = drone.lng - 0.001;
+    LLC.options.scales.x.suggestedMax = drone.lng + 0.001;
+    LLC.options.scales.y.suggestedMin = drone.lat - 0.001;
+    LLC.options.scales.y.suggestedMax = drone.lat + 0.001;
     LLC.update('none');
     
-    // Stop scenarios gracefully
     scenarioActive = false; dep = false; scenarioPhase = 'NORMAL';
     $('cpanel').classList.remove('border-danger'); $('cpanel').classList.add('border-success');
     $('cpanel').style.animation = 'none';
@@ -517,29 +548,25 @@ window.changeLocation = function(locKey) {
         el.setAttribute('stroke', '#10b981'); if (el.tagName === 'circle') el.setAttribute('fill', '#10b981');
     });
     $('stxt').textContent = 'AIRBORNE'; $('stxt').className = 'text-success';
-    $('scenBtn').textContent = '▶ Run Incident Scenario'; $('scenBtn').className = 'btn btn-primary';
+    $('scenBtn').textContent = '▶ Run Incident Scenario'; $('scenBtn').className = 'btn btn-primary'; $('scenBtn').style.animation = 'pulseInfo 2s infinite';
     
     addLog(ts() + ` [INFO] GPS Rerouted: Calibrating coordinates to ${LOCATIONS[locKey].name}.`);
 }
 
-// Draw Professional Gauges
 function drawGauge(id, val, mn, mx, lbl, col) {
   const c = $(id); if (!c) return;
   const ctx = c.getContext('2d'), W = c.width, H = c.height, cx = W / 2, cy = H / 2, r = Math.min(W, H) / 2 - 12;
   ctx.clearRect(0, 0, W, H);
   
   const SA = 135 * Math.PI / 180, EA = (135 + 270) * Math.PI / 180;
-  
-  // Background Ring
   ctx.beginPath(); ctx.arc(cx, cy, r, SA, EA);
-  ctx.strokeStyle = '#f1f5f9'; ctx.lineWidth = 8; ctx.lineCap = 'round'; ctx.stroke();
+  ctx.strokeStyle = '#f1f5f9'; ctx.lineWidth = 10; ctx.lineCap = 'round'; ctx.stroke();
   
-  // Dynamic Value Ring
   const pct = Math.max(0, Math.min(1, (val - mn) / (mx - mn)));
   const VA = SA + pct * (EA - SA);
   if (pct > 0.005) {
     ctx.beginPath(); ctx.arc(cx, cy, r, SA, VA);
-    ctx.strokeStyle = col; ctx.lineWidth = 8; ctx.lineCap = 'round'; ctx.stroke();
+    ctx.strokeStyle = col; ctx.lineWidth = 10; ctx.lineCap = 'round'; ctx.stroke();
   }
   
   ctx.fillStyle = '#0f172a'; ctx.font = '600 13px Inter'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -548,7 +575,6 @@ function drawGauge(id, val, mn, mx, lbl, col) {
   ctx.fillText(lbl, cx, cy + 14);
 }
 
-// Draw Artificial Horizon
 function drawAtt(p, r) {
   const c = $('attc'); if (!c) return;
   const ctx = c.getContext('2d'), W = c.width, H = c.height, cx = W / 2, cy = H / 2;
@@ -557,18 +583,14 @@ function drawAtt(p, r) {
   ctx.save(); ctx.translate(cx, cy); ctx.rotate(r * Math.PI / 180);
   
   const po = p * 1.5;
-  
   ctx.fillStyle = '#3b82f6'; ctx.fillRect(-W, -po - H * 2, W * 2, H * 2);
   ctx.fillStyle = '#a16207'; ctx.fillRect(-W, -po, W * 2, H * 2);
-  
-  ctx.beginPath(); ctx.moveTo(-W, -po); ctx.lineTo(W, -po); 
-  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-W, -po); ctx.lineTo(W, -po); ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
   
   for (let pp = -40; pp <= 40; pp += 10) {
     if (pp === 0) continue;
     const y = -po - pp * 1.5, lw = Math.abs(pp) % 20 === 0 ? 30 : 15;
-    ctx.beginPath(); ctx.moveTo(-lw, y); ctx.lineTo(lw, y); 
-    ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-lw, y); ctx.lineTo(lw, y); ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.lineWidth = 1; ctx.stroke();
   }
   ctx.restore();
   
@@ -576,7 +598,6 @@ function drawAtt(p, r) {
   ctx.beginPath(); ctx.moveTo(cx - 30, cy); ctx.lineTo(cx - 10, cy); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(cx + 10, cy); ctx.lineTo(cx + 30, cy); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(cx, cy - 5); ctx.lineTo(cx, cy + 5); ctx.stroke();
-  
   ctx.fillStyle = '#f59e0b'; ctx.beginPath(); ctx.arc(cx, cy, 3, 0, Math.PI * 2); ctx.fill();
   ctx.restore();
 }
@@ -596,17 +617,10 @@ function drawTiltOverlay() {
     if (samplesAgo === null) return;
     const idx = TILT_MAX - 1 - Math.min(samplesAgo, TILT_MAX - 1);
     const x = leftPad + idx / TILT_MAX * chartW;
-    
-    ctx.save();
-    ctx.setLineDash([4, 3]);
-    ctx.strokeStyle = color; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.moveTo(x, topPad); ctx.lineTo(x, topPad + chartH); ctx.stroke();
-    ctx.setLineDash([]);
-    
+    ctx.save(); ctx.setLineDash([4, 3]); ctx.strokeStyle = color; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(x, topPad); ctx.lineTo(x, topPad + chartH); ctx.stroke(); ctx.setLineDash([]);
     ctx.fillStyle = color; ctx.font = '600 9px Inter'; ctx.textAlign = 'left';
-    const lx = Math.min(x + 4, oc.width - 60);
-    ctx.fillText(label, lx, topPad + 10);
-    ctx.restore();
+    ctx.fillText(label, Math.min(x + 4, oc.width - 60), topPad + 10); ctx.restore();
   }
 
   drawEventLine(fallSamplesAgo, '#ef4444', 'INCIDENT');
@@ -638,239 +652,236 @@ function renderSat(n) {
 
 window.dchute = function() {
   if (dep) return; dep = true;
-  const curAlt = altH[altH.length - 1] || 0;
-  chuteAltVal = curAlt; chuteLatLng = { lat: droneLat, lng: droneLng };
-  chuteSamplesAgo = 0;
+  chuteAltVal = drone.alt; chuteLatLng = { lat: drone.lat, lng: drone.lng }; chuteSamplesAgo = 0;
 
   if (leafletMap) {
-    const chuteIcon = L.divIcon({
-      html: `<div style="font-size:22px; filter: drop-shadow(0 4px 6px rgba(0,0,0,0.3));">🪂</div>`, iconSize: [26, 26], className: ''
-    });
+    const chuteIcon = L.divIcon({ html: `<div style="font-size:22px; filter: drop-shadow(0 4px 6px rgba(0,0,0,0.3));">🪂</div>`, iconSize: [26, 26], className: '' });
     if (chuteMark) chuteMark.remove();
-    chuteMark = L.marker([droneLat, droneLng], { icon: chuteIcon }).addTo(leafletMap);
+    chuteMark = L.marker([drone.lat, drone.lng], { icon: chuteIcon }).addTo(leafletMap);
   }
 
-  LLC.data.datasets[2].data.push({ x: droneLng, y: droneLat }); LLC.update('none');
-
-  $('cpanel').classList.remove('border-success');
-  $('cpanel').classList.add('border-danger');
+  $('cpanel').classList.remove('border-success'); $('cpanel').classList.add('border-danger');
   $('cpanel').style.animation = 'pulseAlert 1s infinite';
-  
   $('cs').textContent = 'SYSTEM DEPLOYED'; $('cs').className = 'text-danger';
   $('cd').textContent = 'EMERGENCY PROTOCOL ACTIVE'; $('cd').className = 'text-danger';
-  
   $('cbtn').disabled = true; $('cbtn').className = 'btn btn-danger'; $('cbtn').textContent = 'RECOVERY IN PROGRESS';
-  $('csvg').querySelectorAll('path,line,circle').forEach(el => {
-    el.setAttribute('stroke', '#ef4444');
-    if (el.tagName === 'circle') el.setAttribute('fill', '#ef4444');
-  });
-  
+  $('csvg').querySelectorAll('path,line,circle').forEach(el => { el.setAttribute('stroke', '#ef4444'); if (el.tagName === 'circle') el.setAttribute('fill', '#ef4444'); });
   $('stxt').textContent = 'DESCENDING'; $('stxt').className = 'text-warning';
-  addLog(ts() + ' [CRITICAL] Incident threshold met at altitude ' + curAlt.toFixed(0) + 'm');
+  
+  addLog(ts() + ' [CRITICAL] Incident threshold met at altitude ' + drone.alt.toFixed(0) + 'm');
   addLog(ts() + ' [INFO] Parachute Deployment System successfully discharged.');
 };
 
 const SCENARIO_EVENTS = [
-  { at: 4, fn: () => { addLog(ts() + ' [INFO] Pre-flight checks optimal. Autopilot navigation engaged.'); } },
-  { at: 10, fn: () => { addLog(ts() + ' [WARN] Environmental alert: High wind sheer detected at 120m AGL.'); scenarioPhase = 'GUST'; } },
+  { at: 4, fn: () => { 
+      addLog(ts() + ' [INFO] Waypoint Alpha reached. Initiating course adjustment.');
+      drone.tgtYaw += 90; // Trigger physical turn
+  }},
+  { at: 10, fn: () => { 
+      addLog(ts() + ' [WARN] Environmental alert: High wind sheer detected at 120m AGL.'); 
+      scenarioPhase = 'GUST'; 
+  }},
   { at: 16, fn: () => {
-    addLog(ts() + ' [CRITICAL] System Fault: Propulsion anomaly on Rotor 3.');
-    addLog(ts() + ' [CRITICAL] Instability threshold exceeded. Freefall trajectory detected.');
-    scenarioPhase = 'FALLING';
-    $('stxt').textContent = 'EMERGENCY DESCENT'; $('stxt').className = 'text-danger';
-    fallAltVal = altH[altH.length - 1]; fallSamplesAgo = 0; fallLatLng = { lat: droneLat, lng: droneLng };
-    
-    if (leafletMap) {
-      const fIcon = L.divIcon({
-        html: `<div style="width:16px;height:16px;background:#ef4444;border-radius:50%;border:2px solid #fff;box-shadow:0 0 10px rgba(239, 68, 68, 0.9);"></div>`,
-        iconSize: [16, 16], iconAnchor: [8, 8], className: ''
-      });
-      if (fallMark) fallMark.remove();
-      fallMark = L.marker([droneLat, droneLng], { icon: fIcon }).addTo(leafletMap);
-    }
-    LLC.data.datasets[2].data = [{ x: fallLatLng.lng, y: fallLatLng.lat }]; LLC.update('none');
+      addLog(ts() + ' [CRITICAL] System Fault: Propulsion anomaly on Rotor 3.');
+      addLog(ts() + ' [CRITICAL] Instability threshold exceeded. Freefall trajectory detected.');
+      scenarioPhase = 'FALLING';
+      $('stxt').textContent = 'EMERGENCY DESCENT'; $('stxt').className = 'text-danger';
+      drone.tgtAlt = 0; drone.tgtVel = 35;
+      
+      fallAltVal = drone.alt; fallSamplesAgo = 0; fallLatLng = { lat: drone.lat, lng: drone.lng };
+      if (leafletMap) {
+        const fIcon = L.divIcon({ html: `<div style="width:16px;height:16px;background:#ef4444;border-radius:50%;border:2px solid #fff;box-shadow:0 0 10px rgba(239, 68, 68, 0.9);"></div>`, iconSize: [16, 16], iconAnchor: [8, 8], className: '' });
+        if (fallMark) fallMark.remove();
+        fallMark = L.marker([drone.lat, drone.lng], { icon: fIcon }).addTo(leafletMap);
+      }
   }},
   { at: 22, fn: () => { addLog(ts() + ' [CRITICAL] Telemetry Warning: Critical altitude loss rapidly approaching.'); } },
   { at: 26, fn: () => { addLog(ts() + ' [INFO] Automated Safety Protocol Engaged.'); window.dchute(); scenarioPhase = 'DESCENDING'; } },
   { at: 34, fn: () => { addLog(ts() + ' [INFO] Descent stabilization confirmed. Regulating descent speed parameters.'); } },
   { at: 52, fn: () => { 
-    addLog(ts() + ' [INFO] Safe touchdown confirmed. Recovery beacon activated.'); 
-    scenarioPhase = 'LANDED'; $('stxt').textContent = 'SECURED'; $('stxt').className = 'text-muted';
-    $('cpanel').style.animation = 'none';
+      addLog(ts() + ' [INFO] Safe touchdown confirmed. Recovery beacon activated.'); 
+      scenarioPhase = 'LANDED'; $('stxt').textContent = 'SECURED'; $('stxt').className = 'text-muted';
+      $('cpanel').style.animation = 'none';
   }}
 ];
 
 function startScenario() {
   if (scenarioActive) return;
   scenarioActive = true; scenarioTick = 0; firedEvents.clear(); dep = false; scenarioPhase = 'NORMAL';
-  pitch = 2; roll = 1; yaw = 90;
-
+  
   $('cpanel').classList.remove('border-danger'); $('cpanel').classList.add('border-success');
   $('cpanel').style.animation = 'none';
   $('cs').textContent = 'SYSTEM ARMED'; $('cs').className = 'text-success';
   $('cd').textContent = 'MONITORING DESCENT RATE'; $('cd').className = 'text-muted';
   $('cbtn').disabled = false; $('cbtn').className = 'btn btn-primary'; $('cbtn').textContent = 'Override: Deploy';
-  $('csvg').querySelectorAll('path,line,circle').forEach(el => {
-    el.setAttribute('stroke', '#10b981'); if (el.tagName === 'circle') el.setAttribute('fill', '#10b981');
-  });
-  
+  $('csvg').querySelectorAll('path,line,circle').forEach(el => { el.setAttribute('stroke', '#10b981'); if (el.tagName === 'circle') el.setAttribute('fill', '#10b981'); });
   $('stxt').textContent = 'AIRBORNE'; $('stxt').className = 'text-success';
 
   fallAltVal = null; chuteAltVal = null; fallSamplesAgo = null; chuteSamplesAgo = null; fallLatLng = null; chuteLatLng = null; maxTilt = 0;
-  LLC.data.datasets[2].data = []; LLC.data.datasets[3].data = []; LLC.update('none');
   if (fallMark) { fallMark.remove(); fallMark = null; }
   if (chuteMark) { chuteMark.remove(); chuteMark = null; }
-  if (flightPath) flightPath.setLatLngs([[BASE_LAT, BASE_LNG]]);
 
   addLog(ts() + ' ===========================================');
   addLog(ts() + ' [INFO] INITIATING SIMULATION SCENARIO');
   addLog(ts() + ' ===========================================');
-  
-  $('scenBtn').textContent = '■ Simulation Active';
-  $('scenBtn').className = 'btn btn-danger';
-  $('scenBtn').style.animation = 'pulseAlert 1.5s infinite';
+  $('scenBtn').textContent = '■ Simulation Active'; $('scenBtn').className = 'btn btn-danger'; $('scenBtn').style.animation = 'pulseAlert 1.5s infinite';
+}
+
+function processPhysics() {
+    if (scenarioActive) {
+        scenarioTick++;
+        if (scenarioPhase === 'GUST') {
+           drone.tgtRoll = (Math.random() - 0.5) * 45;
+           drone.tgtPitch = (Math.random() - 0.5) * 20;
+           drone.tgtVel = 12 + Math.random() * 8;
+        } else if (scenarioPhase === 'FALLING') {
+           drone.tgtPitch = -80; drone.tgtRoll = 45; drone.tgtYaw += 30; drone.tgtAlt = 0; drone.tgtVel = 35;
+        } else if (scenarioPhase === 'DESCENDING') {
+           drone.tgtPitch = 0; drone.tgtRoll = 0; drone.tgtYaw += 10; drone.tgtAlt = 0; drone.tgtVel = 4;
+        }
+    } else {
+        if(mS % 20 === 0) { // Auto-wander navigation
+            drone.tgtYaw += (Math.random() - 0.5) * 70;
+            drone.tgtAlt = 120 + (Math.random() - 0.5) * 30; 
+            drone.tgtVel = 14 + (Math.random() - 0.5) * 5;
+        }
+        let yawDiff = drone.tgtYaw - drone.yaw;
+        yawDiff = ((yawDiff + 180) % 360 + 360) % 360 - 180;
+        drone.tgtRoll = Math.max(-35, Math.min(35, yawDiff * 0.6)); // bank accurately into turns
+        drone.tgtPitch = (drone.vel - drone.tgtVel) * 2.5; // pitch up to decelerate
+    }
+
+    // Kinematic smoothing
+    drone.pitch += (drone.tgtPitch - drone.pitch) * 0.15;
+    drone.roll += (drone.tgtRoll - drone.roll) * 0.15;
+    
+    let yDiff = drone.tgtYaw - drone.yaw;
+    yDiff = ((yDiff + 180) % 360 + 360) % 360 - 180;
+    drone.yaw += yDiff * (scenarioPhase === 'FALLING' ? 0.8 : 0.05);
+    drone.yaw = (drone.yaw + 360) % 360;
+
+    drone.vel += (drone.tgtVel - drone.vel) * 0.1;
+    
+    let altError = drone.tgtAlt - drone.alt;
+    let targetVZ = Math.max(-15, Math.min(15, altError * 0.5));
+    if (scenarioPhase === 'FALLING') targetVZ = -35;
+    if (scenarioPhase === 'DESCENDING') targetVZ = -4; 
+    
+    drone.vZ += (targetVZ - drone.vZ) * 0.2;
+    drone.alt += drone.vZ * DT;
+    if(drone.alt < 0) { drone.alt = 0; drone.vZ = 0; drone.vel = 0; drone.pitch = 0; drone.roll = 0; }
+
+    let vN = drone.vel * Math.cos(drone.yaw * Math.PI / 180);
+    let vE = drone.vel * Math.sin(drone.yaw * Math.PI / 180);
+    drone.lat += (vN * DT) / 111320;
+    drone.lng += (vE * DT) / (111320 * Math.cos(drone.lat * Math.PI / 180));
+
+    // Realistic Acceleration 
+    let pR = drone.pitch * Math.PI / 180, rR = drone.roll * Math.PI / 180;
+    accel.x = (drone.vel - drone.tgtVel)*0.05 + Math.sin(pR);
+    accel.y = Math.sin(rR);
+    accel.z = Math.cos(pR) * Math.cos(rR) + (drone.vZ - targetVZ)*0.02;
+    
+    if(scenarioPhase === 'FALLING') {
+       accel.z = Math.random() * 0.3; accel.x += (Math.random()-0.5)*1.5; accel.y += (Math.random()-0.5)*1.5;
+    }
+    
+    drone.bat = Math.max(0, drone.bat - 0.012);
+    drone.cpu = drone.cpu * 0.85 + (35 + Math.random() * 25) * 0.15;
+    if (scenarioPhase === 'FALLING') drone.cpu = 85 + Math.random() * 10;
 }
 
 function tick() {
-  T += .06; mS++;
+  T += 0.06; mS++;
   $('tmr').textContent = `${pad(Math.floor(mS / 3600))}:${pad(Math.floor(mS % 3600 / 60))}:${pad(mS % 60)}`;
 
+  processPhysics();
+
   if (scenarioActive) {
-    scenarioTick++;
-    SCENARIO_EVENTS.forEach((evt, i) => {
-      if (!firedEvents.has(i) && scenarioTick >= evt.at) { firedEvents.add(i); evt.fn(); }
-    });
+    SCENARIO_EVENTS.forEach((evt, i) => { if (!firedEvents.has(i) && scenarioTick >= evt.at) { firedEvents.add(i); evt.fn(); } });
     if (scenarioTick > 60) {
-      scenarioActive = false;
-      $('scenBtn').textContent = '▶ Run Incident Scenario';
-      $('scenBtn').className = 'btn btn-primary';
-      $('scenBtn').style.animation = 'pulseInfo 2s infinite';
+      scenarioActive = false; $('scenBtn').textContent = '▶ Run Incident Scenario'; $('scenBtn').className = 'btn btn-primary'; $('scenBtn').style.animation = 'pulseInfo 2s infinite';
     }
   }
 
-  if (scenarioPhase === 'FALLING') {
-    pitch = Math.max(-85, Math.min(85, pitch + (Math.random() - .22) * 18));
-    roll = Math.max(-85, Math.min(85, roll + (Math.random() - .5) * 15));
-    yaw += (Math.random() - .5) * 8;
-  } else if (scenarioPhase === 'GUST') {
-    pitch = Math.max(-55, Math.min(55, pitch + (Math.random() - .4) * 9));
-    roll = Math.max(-55, Math.min(55, roll + (Math.random() - .5) * 7));
-    yaw += (Math.random() - .5) * 4;
-  } else if (scenarioPhase === 'DESCENDING') {
-    pitch += (0 - pitch) * .1 + (Math.random() - .5) * 3;
-    roll += (0 - roll) * .1 + (Math.random() - .5) * 2.5;
-    yaw += (Math.random() - .5) * 1.5;
-  } else if (scenarioPhase === 'LANDED') {
-    pitch += (0 - pitch) * .3; roll += (0 - roll) * .3;
-  } else {
-    pitch += ((Math.random() - .5) * 2.8); roll += ((Math.random() - .5) * 2.2); yaw += ((Math.random() - .46) * 1.8);
-  }
-  pitch = Math.max(-85, Math.min(85, pitch));
-  roll = Math.max(-85, Math.min(85, roll));
-  yaw = ((yaw % 360) + 360) % 360;
-
-  if (Math.sqrt(pitch * pitch + roll * roll) > maxTilt) maxTilt = Math.sqrt(pitch * pitch + roll * roll);
-
-  pitchH.push(pitch); rollH.push(roll);
+  if (Math.sqrt(drone.pitch * drone.pitch + drone.roll * drone.roll) > maxTilt) maxTilt = Math.sqrt(drone.pitch * drone.pitch + drone.roll * drone.roll);
+  pitchH.push(drone.pitch); rollH.push(drone.roll);
   if (pitchH.length > TILT_MAX) { pitchH.shift(); rollH.shift(); }
-  if (fallSamplesAgo !== null) fallSamplesAgo++;
-  if (chuteSamplesAgo !== null) chuteSamplesAgo++;
+  if (fallSamplesAgo !== null) fallSamplesAgo++; if (chuteSamplesAgo !== null) chuteSamplesAgo++;
 
   TC.data.datasets[0].data = [...pitchH]; TC.data.datasets[1].data = [...rollH]; TC.update('none');
   drawTiltOverlay();
 
-  drawGauge('pg', pitch, -90, 90, 'PITCH', Math.abs(pitch) > 55 ? '#ef4444' : '#2563eb');
-  drawGauge('rg', roll, -90, 90, 'ROLL', Math.abs(roll) > 55 ? '#ef4444' : '#f59e0b');
-  drawGauge('yg', yaw, 0, 360, 'HEADING', '#10b981');
-  drawAtt(pitch, roll);
+  drawGauge('pg', drone.pitch, -90, 90, 'PITCH', Math.abs(drone.pitch) > 55 ? '#ef4444' : '#2563eb');
+  drawGauge('rg', drone.roll, -90, 90, 'ROLL', Math.abs(drone.roll) > 55 ? '#ef4444' : '#f59e0b');
+  drawGauge('yg', drone.yaw, 0, 360, 'HEADING', '#10b981');
+  drawAtt(drone.pitch, drone.roll);
 
-  let na, nv;
-  if (dep) {
-    na = Math.max(0, (altH[altH.length - 1] || 50) - 2.3 - Math.random() * .5); nv = 2.5 + Math.random() * .4;
-  } else if (scenarioPhase === 'FALLING') {
-    na = Math.max(50, (altH[altH.length - 1] || 150) - 10 - Math.random() * 4); nv = 20 + Math.random() * 6;
-  } else if (scenarioPhase === 'GUST') {
-    na = (altH[altH.length - 1] || 140) + (Math.random() - .65) * 6; nv = 17 + Math.random() * 5;
-  } else if (scenarioPhase === 'LANDED') {
-    na = 0; nv = 0;
-  } else {
-    na = 110 + Math.sin(T * .24) * 12 + Math.sin(T * .7) * 5 + (Math.random() - .5) * 2.5; nv = 13 + Math.cos(T * .34) * 3 + (Math.random() - .5) * 2;
-  }
-  
-  // Dynamic arrows for altitude trend
-  const prevAlt = altH[altH.length - 1] || na;
-  const altDiff = na - prevAlt;
+  const altDiff = drone.alt - (altH[altH.length - 1] || drone.alt);
   let dir = '▶', dirC = '#94a3b8';
-  if(altDiff > 0.4) { dir = '▲'; dirC = '#10b981'; }
-  else if(altDiff < -0.4) { dir = '▼'; dirC = '#f59e0b'; }
+  if(altDiff > 0.3) { dir = '▲'; dirC = '#10b981'; } else if(altDiff < -0.3) { dir = '▼'; dirC = '#f59e0b'; }
   
-  altH.push(na); velH.push(nv);
+  altH.push(drone.alt); velH.push(drone.vel);
   if (altH.length > MAX) { altH.shift(); velH.shift(); }
   
-  $('av').innerHTML = `${na.toFixed(1)} <span style="font-size:12px; color:${dirC}; margin-left:4px; font-weight:normal; font-family:sans-serif;">${dir}</span>`;
-  $('vv').textContent = nv.toFixed(1);
-  const vs = (na - (altH[altH.length - 2] || na)) * 2; 
-  $('vsv').textContent = vs.toFixed(1);
+  $('av').innerHTML = `${drone.alt.toFixed(1)} <span style="font-size:12px; color:${dirC}; margin-left:4px;">${dir}</span>`;
+  $('vv').textContent = drone.vel.toFixed(1);
+  $('vsv').textContent = drone.vZ.toFixed(1);
   AC.data.datasets[0].data = [...altH]; AC.data.datasets[1].data = [...velH]; AC.update('none');
 
-  bat = Math.max(0, bat - .025); const bp = Math.round(bat);
+  const bp = Math.round(drone.bat);
   $('bpct').textContent = bp + '%'; $('bbar').style.width = bp + '%';
-  const bc = bp > 50 ? '#10b981' : bp > 20 ? '#f59e0b' : '#ef4444';
-  $('bbar').style.background = bc; $('bpct').style.color = bc;
+  $('bbar').style.background = bp > 50 ? '#10b981' : bp > 20 ? '#f59e0b' : '#ef4444'; $('bpct').style.color = $('bbar').style.background;
 
-  cpu = Math.max(12, Math.min(98, scenarioPhase === 'FALLING' ? 75 + Math.random() * 23 : 28 + Math.sin(T * 1.2) * 20 + Math.random() * 8));
-  $('cpup').textContent = Math.round(cpu) + '%'; $('cpub').style.width = cpu + '%';
-  $('cpub').style.background = cpu > 80 ? '#ef4444' : '#f59e0b'; $('cpup').style.color = cpu > 80 ? '#ef4444' : '#f59e0b';
+  $('cpup').textContent = Math.round(drone.cpu) + '%'; $('cpub').style.width = drone.cpu + '%';
+  $('cpub').style.background = drone.cpu > 80 ? '#ef4444' : '#f59e0b'; $('cpup').style.color = $('cpub').style.background;
 
-  const sc = 11 + Math.floor(Math.random() * 5); $('satc').textContent = sc + ' SAT'; renderSat(sc);
-  $('ulv').innerHTML = `${Math.round(92 + Math.random() * 7)}% <span class="live-indicator" style="margin-left: 4px; width:4px; height:4px;"></span>`;
-
-  const gx = (Math.random() - .5) * (scenarioPhase === 'FALLING' ? 1.5 : .25);
-  const gy = (Math.random() - .5) * (scenarioPhase === 'FALLING' ? 1.5 : .2);
-  const gz = scenarioPhase === 'FALLING' ? 1 + Math.random() * 3 : 9.75 + Math.random() * .12;
-  $('gxv').textContent = (gx >= 0 ? '+' : '') + gx.toFixed(3) + 'g';
-  $('gyv').textContent = (gy >= 0 ? '+' : '') + gy.toFixed(3) + 'g';
-  $('gzv').textContent = gz.toFixed(2) + 'g';
+  $('gxv').textContent = (accel.x >= 0 ? '+' : '') + accel.x.toFixed(3) + 'g';
+  $('gyv').textContent = (accel.y >= 0 ? '+' : '') + accel.y.toFixed(3) + 'g';
+  $('gzv').textContent = accel.z.toFixed(2) + 'g';
   
-  const gxP = 50 + (gx / (scenarioPhase === 'FALLING' ? 1.5 : .25)) * 50;
-  const gyP = 50 + (gy / (scenarioPhase === 'FALLING' ? 1.5 : .2)) * 50;
-  $('gxb').style.left = Math.min(gxP, 50) + '%'; $('gxb').style.width = Math.abs(gxP - 50) + '%';
-  $('gyb').style.left = Math.min(gyP, 50) + '%'; $('gyb').style.width = Math.abs(gyP - 50) + '%';
-  $('gzb').style.width = Math.max(0, Math.min(100, scenarioPhase === 'FALLING' ? (gz / 4 * 100) : ((gz - 9.7) / .15 * 100))) + '%';
+  $('gxb').style.left = Math.min(50 + (accel.x / 1.5) * 50, 50) + '%'; $('gxb').style.width = Math.abs((accel.x / 1.5) * 50) + '%';
+  $('gyb').style.left = Math.min(50 + (accel.y / 1.5) * 50, 50) + '%'; $('gyb').style.width = Math.abs((accel.y / 1.5) * 50) + '%';
+  $('gzb').style.width = Math.max(0, Math.min(100, (accel.z / 2) * 100)) + '%';
 
-  if (scenarioPhase !== 'LANDED') {
-    latVel = Math.max(-0.00003, Math.min(0.00003, latVel + (Math.random() - .5) * .000004));
-    lngVel = Math.max(-0.00003, Math.min(0.00003, lngVel + (Math.random() - .5) * .000004));
-    if (Math.abs(droneLat - BASE_LAT) > 0.004) latVel *= -.8;
-    if (Math.abs(droneLng - BASE_LNG) > 0.004) lngVel *= -.8;
-    droneLat += latVel; droneLng += lngVel;
-  }
-
-  latH.push(droneLat); lngH.push(droneLng);
+  latH.push(drone.lat); lngH.push(drone.lng);
   if (latH.length > MAX) { latH.shift(); lngH.shift(); }
 
-  $('gco').innerHTML = `<span style="color:#0f172a">LAT:</span> ${droneLat.toFixed(5)} <span style="margin-left: 8px; color:#0f172a">LNG:</span> ${droneLng.toFixed(5)}`;
+  $('gco').innerHTML = `<span style="color:#0f172a">LAT:</span> ${drone.lat.toFixed(6)} <span style="margin-left: 8px; color:#0f172a">LNG:</span> ${drone.lng.toFixed(6)}`;
 
   if (leafletMap && droneMarker) {
-    droneMarker.setLatLng([droneLat, droneLng]);
-    if (flightPath) flightPath.addLatLng([droneLat, droneLng]);
+    droneMarker.setLatLng([drone.lat, drone.lng]);
+    const mWrap = document.getElementById('droneMarkerWrapper');
+    if (mWrap) mWrap.style.transform = `rotate(${drone.yaw}deg)`;
+    if (flightPath) flightPath.addLatLng([drone.lat, drone.lng]);
+
+    // Keep map centered if droner escapes bounds
+    if(mS % 10 === 0 && scenarioPhase !== 'LANDED') {
+        if(!leafletMap.getBounds().contains([drone.lat, drone.lng])) {
+             leafletMap.panTo([drone.lat, drone.lng], {animate: true, duration: 1.0});
+        }
+    }
   }
 
   LLC.data.datasets[0].data = latH.map((la, i) => ({ x: lngH[i], y: la }));
-  LLC.data.datasets[3].data = [{ x: droneLng, y: droneLat }];
+  LLC.data.datasets[1].data = [{ x: LOCATIONS[currentLoc].lng, y: LOCATIONS[currentLoc].lat }];
+  if(fallLatLng) LLC.data.datasets[2].data = [{ x: fallLatLng.lng, y: fallLatLng.lat }];
+  LLC.data.datasets[3].data = [{ x: drone.lng, y: drone.lat }];
   LLC.update('none');
 
-  if (mS > 0 && mS % 20 === 0 && !scenarioActive) {
-    const ev = ['[SYS] Network Keep-alive Packet Sent', '[INFO] Automatic Route Correction Adjusted', '[INFO] Thermal Sensors Polled - Nominal', '[INFO] Secondary Gyroscope Metrics Verified', '[INFO] Ground Control Synchronization OK'];
+  if (mS > 0 && mS % 30 === 0 && !scenarioActive) {
+    const ev = ['[SYS] Network Keep-alive Packet Sent', '[INFO] Thermal Sensors Polled - Nominal', '[INFO] Secondary Gyroscope Metrics Verified', '[INFO] Ground Control Synchronization OK'];
     addLog(ts() + ' ' + ev[Math.floor(Math.random() * ev.length)]);
   }
+  
+  $('ulv').innerHTML = `${Math.round(92 + Math.random() * 7)}% <span class="live-indicator" style="margin-left: 4px; width:4px; height:4px;"></span>`;
 }
 
 renderLog(); renderSat(14);
-drawGauge('pg', pitch, -90, 90, 'PITCH', '#2563eb');
-drawGauge('rg', roll, -90, 90, 'ROLL', '#f59e0b');
-drawGauge('yg', yaw, 0, 360, 'HEADING', '#10b981');
-drawAtt(pitch, roll);
+drawGauge('pg', drone.pitch, -90, 90, 'PITCH', '#2563eb');
+drawGauge('rg', drone.roll, -90, 90, 'ROLL', '#f59e0b');
+drawGauge('yg', drone.yaw, 0, 360, 'HEADING', '#10b981');
+drawAtt(drone.pitch, drone.roll);
 initLeaflet();
 drawTiltOverlay();
 
